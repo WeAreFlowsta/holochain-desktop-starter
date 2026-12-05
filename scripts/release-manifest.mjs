@@ -30,42 +30,16 @@
 // from the repository (tauri.conf.json and names.rs), so a renamed app needs
 // no change here.
 //
-// The Vault signs only for an app it is connected to. This tool connects as
-// YOUR app, from the origin below: add that origin to your app's registered
-// origins at dev.flowsta.com, and put the app's client id in .env
-// (VITE_FLOWSTA_CLIENT_ID) or in FLOWSTA_RELEASE_CLIENT_ID. The first run
-// asks you to approve the connection in your Vault. Needs the GitHub CLI
+// The Vault signs only for a program it is connected to. This tool asks
+// through the flowsta command-line tool (scripts/flowsta-tool.mjs): install
+// it and run `flowsta connect` once. Needs the GitHub CLI
 // (`gh auth login`) or a GITHUB_TOKEN that may write releases.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, verify as cryptoVerify } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import blake from 'blakejs';
-
-/** A POST to the running Vault that waits as long as its approval dialog
- *  does (fetch gives up after five minutes; the dialog allows ten). */
-function postToVault(url, origin, payload, waitMs = 11 * 60 * 1000) {
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify(payload);
-    const req = http.request(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Origin: origin },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('error', reject);
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, text: async () => text, json: async () => JSON.parse(text) });
-      });
-    });
-    req.setTimeout(waitMs, () => req.destroy(new Error(`no answer from the Vault in ${Math.round(waitMs / 60000)} minutes`)));
-    req.on('error', reject);
-    req.end(body);
-  });
-}
+import { signWithVault } from './flowsta-tool.mjs';
 
 /** Canonical JSON: the one byte sequence a JSON value has (keys sorted, no
  *  whitespace), so a signature over it means the same to the signer and
@@ -75,15 +49,6 @@ function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v === undefined ? null : v)).join(',')}]`;
   const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
-}
-
-/** A Holochain agent key from 32 key bytes, as text: the type prefix, the
- *  key, and four location bytes (a 16-byte BLAKE2b of the key, folded). */
-function agentKeyText(raw32) {
-  const hash = blake.blake2b(raw32, null, 16);
-  const location = Buffer.alloc(4);
-  for (let i = 0; i < 16; i++) location[i % 4] ^= hash[i];
-  return `u${Buffer.concat([Buffer.from([0x84, 0x20, 0x24]), raw32, location]).toString('base64url')}`;
 }
 
 // ---- The app, from the repository ------------------------------------------
@@ -108,9 +73,6 @@ const [BETA_TAG, STABLE_TAG, UPDATES_TAG] = [`${PREFIX}-beta`, `${PREFIX}-stable
 const LINES = ['holochain-0.7'];
 const SIGNERS = [...(/pub const RELEASE_SIGNERS: &\[&str\] = &\[([^\]]*)\];/.exec(namesRs) || ['', ''])[1].matchAll(/"(did:flowsta:u[A-Za-z0-9_-]+)"/g)].map((m) => m[1]);
 if (SIGNERS.length === 0) throw new Error('RELEASE_SIGNERS in names.rs lists no Flowsta identity');
-// The origin this tool presents to the Vault: one of your app's registered
-// origins (dev.flowsta.com).
-const ORIGIN = 'http://localhost:7331';
 const MAX_SEQUENCE_JUMP = 100;
 
 const args = process.argv.slice(2);
@@ -127,7 +89,6 @@ if (!tag || tag.startsWith('--')) {
 if (!tag.startsWith(cfg.tagPrefix)) throw new Error(`release tags start with ${cfg.tagPrefix} (v1.2.0, v1.2.0-beta.1)`);
 const dryRun = flag('dry-run');
 const upload = !flag('no-upload') && !dryRun;
-const VAULT = opt('vault', 'http://localhost:27777').replace(/\/$/, '');
 const configDir = path.join(os.homedir(), '.config', PREFIX);
 
 // ---- GitHub ---------------------------------------------------------------
@@ -377,37 +338,11 @@ if (dryRun) {
   process.exit(0);
 }
 
-// ---- The Vault signs, for an app it is connected to. This tool has a key
-// of its own (made at its first run, kept in your config folder) and
-// connects as your app from ORIGIN.
-const status = await fetch(`${VAULT}/status`).then((r) => r.json()).catch(() => null);
-if (!status) throw new Error(`no Vault at ${VAULT}: open Flowsta Vault and unlock it`);
-if (!status.unlocked) throw new Error('the Vault is locked: unlock it first');
-const toolKeyFile = process.env.RELEASE_TOOL_KEY || path.join(configDir, 'release-tool.key');
-if (!fs.existsSync(toolKeyFile)) {
-  fs.mkdirSync(path.dirname(toolKeyFile), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(toolKeyFile, generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
-}
-const appKey = agentKeyText(createPublicKey(createPrivateKey(fs.readFileSync(toolKeyFile, 'utf8'))).export({ format: 'der', type: 'spki' }).subarray(-32));
-// Every request names the app by its client id: a Vault that holds links to
-// several apps from this tool's origin (two projects released from one
-// computer) refuses a request that does not say which one it is.
-const fromEnvFile = fs.existsSync('.env') ? (/^\s*VITE_FLOWSTA_CLIENT_ID\s*=\s*["']?([^"'\s]+)/m.exec(fs.readFileSync('.env', 'utf8')) || [])[1] : undefined;
-const clientId = process.env.FLOWSTA_RELEASE_CLIENT_ID || process.env.VITE_FLOWSTA_CLIENT_ID || fromEnvFile;
-if (!clientId) throw new Error('put your app\'s client id in .env (VITE_FLOWSTA_CLIENT_ID) or in FLOWSTA_RELEASE_CLIENT_ID');
-const linked = await fetch(`${VAULT}/link-status?app_agent_pub_key=${encodeURIComponent(appKey)}&client_id=${encodeURIComponent(clientId)}`, { headers: { Origin: ORIGIN } }).then((r) => r.json()).catch(() => ({ linked: false }));
-if (!linked.linked) {
-  console.log('connecting this tool to your Vault (approve it there within a minute)...');
-  const r = await postToVault(`${VAULT}/link-identity`, ORIGIN, { app_name: `${NAME} (release tool)`, client_id: clientId, app_agent_pub_key: appKey });
-  if (r.status === 408) throw new Error('nobody answered the connect request in your Vault within its time limit; nothing was signed. Run this again and approve it there');
-  if (!r.ok) throw new Error(`the Vault did not connect the tool: ${r.status} ${await r.text()} (is ${ORIGIN} one of your app's registered origins at dev.flowsta.com?)`);
-}
+// ---- The Vault signs, asked through the flowsta tool (scripts/flowsta-tool.mjs).
 console.log('asking the Vault to sign (approve it there within ten minutes; check the version, channel and hashes against the lines above)...');
-const signRes = await postToVault(`${VAULT}/sign-release-manifest`, ORIGIN, { manifest, client_id: clientId });
-if (!signRes.ok) throw new Error(`sign refused: ${signRes.status} ${await signRes.text()}`);
-const signed = await signRes.json();
+const signed = signWithVault(manifest, { vaultUrl: opt('vault') });
 if (signed.statement !== statement) throw new Error(`the Vault signed a different statement:\n  vault ${signed.statement}\n  here  ${statement}`);
-const sig = Buffer.from(signed.signature, 'base64');
+const sig = Buffer.from(signed.sig, 'base64');
 // The signature must be one an installed copy accepts: an Ed25519
 // signature over the statement by one of RELEASE_SIGNERS.
 const verifiesAs = (did) => {
@@ -417,7 +352,7 @@ const verifiesAs = (did) => {
 };
 const signer = SIGNERS.find(verifiesAs);
 if (!signer) {
-  throw new Error(`the signature is not by an identity in RELEASE_SIGNERS (names.rs), so no installed copy would accept it. The Vault signed as ${signed.signer_did}: unlock the Vault as your release identity, or list this one in RELEASE_SIGNERS and release again.`);
+  throw new Error(`the signature is not by an identity in RELEASE_SIGNERS (names.rs), so no installed copy would accept it. The Vault signed as ${signed.signer}: unlock the Vault as your release identity, or list this one in RELEASE_SIGNERS and release again.`);
 }
 manifest.signature = { signer, sig: sig.toString('base64'), statement };
 const body = JSON.stringify(manifest, null, 2) + '\n';

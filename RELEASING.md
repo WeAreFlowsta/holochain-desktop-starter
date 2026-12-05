@@ -12,7 +12,14 @@ A release is two steps: a tag that builds the installers, and a signature that t
 
 Changing the signers later reaches people only through an update signed by a signer they already have, so list a second identity kept somewhere safe before you need it.
 
-**4. Let the release tool connect.** `scripts/release-manifest.mjs` talks to your Vault as your app, from the origin `http://localhost:7331`. Add that origin to your app's registered origins at dev.flowsta.com. It publishes to your repository through the GitHub CLI: sign in once with `gh auth login`, or set a `GITHUB_TOKEN` that may write releases.
+**4. Let the release tool connect.** `scripts/release-manifest.mjs` asks your Vault to sign through the `flowsta` command-line tool. Install it and connect it once (you approve the connection in your Vault):
+
+```bash
+cargo install --git https://github.com/WeAreFlowsta/flowsta-rust-sdk flowsta-cli
+flowsta connect
+```
+
+It publishes to your repository through the GitHub CLI: sign in once with `gh auth login`, or set a `GITHUB_TOKEN` that may write releases.
 
 **The repository's releases must be public.** Installed copies download each update, and the signed manifest that allows it, from your repository's release pages without signing in to GitHub. The release tool reads the files the same way, so in a private repository it stops at the first one (`404`). Build and try the app from a private repository as long as you like; the first release people can update from needs the repository public.
 

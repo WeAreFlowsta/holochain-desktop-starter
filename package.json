@@ -33,7 +33,6 @@
     "@wdio/spec-reporter": "^9.33.1",
     "@wdio/tauri-plugin": "^1.5.1",
     "@wdio/tauri-service": "^1.5.1",
-    "blakejs": "^1.2.1",
     "prettier": "3.6.2",
     "tailwindcss": "^4.2.0",
     "tsx": "~4.23.15",

@@ -5,7 +5,7 @@ What changed in each release. The release workflow takes a version's block as it
 ## [Unreleased]
 
 - With automatic updates switched off, Settings > Updates says when a newer version is out. Nothing is downloaded until the person switches them on or installs it.
-- The release tool names its app on every request to the Vault, and says plainly when nobody answered the connect request.
+- The release tool asks the Vault to sign through the `flowsta` command-line tool (`flowsta connect`, once). It no longer keeps a key of its own, and your app no longer needs `http://localhost:7331` among its registered origins.
 
 ## [0.1.0] - 2026-11-21
 
